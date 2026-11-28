@@ -9,6 +9,7 @@ and logs everything to `My_Words.txt`.
 from datetime import datetime
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -80,27 +81,55 @@ class ParrotSpeaker:
                     pass
                 return
 
-    def _worker(self) -> None:
-        engine = None
+    @staticmethod
+    def _speak_windows_sapi(text: str, language_name: str) -> bool:
+        """Use native Windows SAPI5 directly to avoid the pyttsx3 multi-utterance deadlock."""
         try:
-            engine = pyttsx3.init()
-            engine.setProperty("rate", 175)
-        except Exception as exc:
-            print(f"[Molena TTS unavailable: {exc}]")
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            try:
+                voice = win32com.client.Dispatch("SAPI.SpVoice")
+                hints = LANGUAGES.get(language_name, LANGUAGES["English"])["voice_hints"]
+                voices = voice.GetVoices()
+                for idx in range(voices.Count):
+                    item = voices.Item(idx)
+                    desc = (item.GetDescription() or "").lower()
+                    if any(h in desc for h in hints):
+                        voice.Voice = item
+                        break
+                voice.Speak(text)
+                return True
+            finally:
+                pythoncom.CoUninitialize()
+        except Exception:
+            return False
 
+    def _worker(self) -> None:
         while True:
             item = self._queue.get()
             if item is None:
                 break
             text, lang_name, force = item
-            if (self.muted and not force) or engine is None:
+            if self.muted and not force:
                 continue
+            if sys.platform == "win32" and self._speak_windows_sapi(text, lang_name):
+                continue
+            engine = None
             try:
+                engine = pyttsx3.init()
+                engine.setProperty("rate", 175)
                 self._pick_voice(engine, lang_name)
                 engine.say(text)
                 engine.runAndWait()
             except Exception as exc:
                 print(f"[Molena TTS error: {exc}]")
+            finally:
+                if engine is not None:
+                    try:
+                        engine.stop()
+                    except Exception:
+                        pass
 
 
 class MolenaApp:
