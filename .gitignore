@@ -1,0 +1,14 @@
+# Virtual environments
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Molena's saved transcripts
+My_Words.txt
+
+# Editors
+.vscode/
+.idea/
