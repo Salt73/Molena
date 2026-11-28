@@ -1,14 +1,16 @@
 """Molena the Parrot — Bilingual (English & Arabic) Auditory Desktop Companion.
 
-Listens to your microphone in a responsive background worker, displays every
-recognized phrase in a tropical parrot-themed Tkinter UI, echoes it aloud with
-automatic language-matched TTS voice selection, and logs to `My_Words.txt`.
+Listens to your microphone in a responsive background worker (automatically
+stopping after 15 seconds of continuous silence), displays every recognized
+phrase in a tropical parrot-themed Tkinter UI, echoes it aloud with automatic
+language-matched TTS voice selection, lets you repeat the last phrase on demand,
+and logs everything to `My_Words.txt`.
 """
 from datetime import datetime
 from pathlib import Path
 import queue
-import shutil
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -16,6 +18,11 @@ import pyttsx3
 import speech_recognition as sr
 
 TRANSCRIPT_FILE = Path("My_Words.txt")
+
+SILENCE_AUTO_STOP_SECONDS = 15.0  # auto-stop listening after 15s of continuous silence
+LISTEN_CHUNK_TIMEOUT = 1.5        # short poll interval so Stop stays responsive
+PHRASE_TIME_LIMIT = 45            # allow long, continuous spoken phrases (seconds)
+PAUSE_THRESHOLD = 1.2             # seconds of brief pause allowed inside a phrase
 
 LANGUAGES = {
     "English": {"sr_code": "en-US", "voice_hints": ("english", "en_", "en-", "zira", "david", "hazel")},
@@ -30,6 +37,7 @@ TEXT_FG = "#132a23"
 ACCENT_GOLD = "#ffb703"   # macaw yellow-gold
 BTN_HEAR = "#2a9d8f"      # emerald green
 BTN_STOP = "#e76f51"      # coral red
+BTN_REPEAT = "#f4a261"    # tropical orange
 BTN_EXPORT = "#3a86ff"    # sky blue
 BTN_CLEAR = "#6c757d"     # slate
 
@@ -38,14 +46,14 @@ class ParrotSpeaker:
     """Dedicated TTS worker thread so `pyttsx3` stays on one COM apartment and never freezes Tk."""
 
     def __init__(self) -> None:
-        self._queue: "queue.Queue[tuple[str, str] | None]" = queue.Queue()
+        self._queue: "queue.Queue[tuple[str, str, bool] | None]" = queue.Queue()
         self.muted = False
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
-    def speak(self, text: str, language_name: str) -> None:
-        if not self.muted and text.strip():
-            self._queue.put((text, language_name))
+    def speak(self, text: str, language_name: str, force: bool = False) -> None:
+        if (force or not self.muted) and text.strip():
+            self._queue.put((text, language_name, force))
 
     def shutdown(self) -> None:
         self._queue.put(None)
@@ -84,8 +92,8 @@ class ParrotSpeaker:
             item = self._queue.get()
             if item is None:
                 break
-            text, lang_name = item
-            if self.muted or engine is None:
+            text, lang_name, force = item
+            if (self.muted and not force) or engine is None:
                 continue
             try:
                 self._pick_voice(engine, lang_name)
@@ -101,15 +109,19 @@ class MolenaApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("🦜 Molena the Parrot — Speech Companion")
-        self.root.geometry("720x540")
-        self.root.minsize(640, 460)
+        self.root.geometry("780x560")
+        self.root.minsize(700, 480)
         self.root.configure(bg=BG_MAIN)
 
         self.recognizer = sr.Recognizer()
+        self.recognizer.pause_threshold = PAUSE_THRESHOLD
         self.stop_event = threading.Event()
         self.listen_thread: threading.Thread | None = None
-        self.ui_queue: "queue.Queue[tuple[str, str]]" = queue.Queue()
+        self.ui_queue: "queue.Queue[tuple[str, object]]" = queue.Queue()
         self.speaker = ParrotSpeaker()
+
+        self.last_phrase: str | None = None
+        self.last_language: str = "English"
 
         self._build_ui()
         self._load_existing_transcript()
@@ -138,7 +150,7 @@ class MolenaApp:
         ).pack(pady=(2, 6))
 
         # Status badge
-        self.status_var = tk.StringVar(value="🦜 Idle — Click 'Hear' to wake Molena")
+        self.status_var = tk.StringVar(value="🦜 Idle — Click 'Hear' to wake Molena (auto-stops after 15s silence)")
         self.status_label = tk.Label(
             header,
             textvariable=self.status_var,
@@ -177,27 +189,39 @@ class MolenaApp:
         controls = tk.Frame(self.root, bg=BG_MAIN, pady=10)
         controls.pack(fill=tk.X, padx=20, pady=(0, 12))
 
-        btn_style = {"font": ("Segoe UI", 10, "bold"), "fg": "white", "relief": tk.FLAT, "padx": 14, "pady": 6, "cursor": "hand2"}
+        btn_style = {
+            "font": ("Segoe UI", 10, "bold"),
+            "fg": "white",
+            "relief": tk.FLAT,
+            "padx": 12,
+            "pady": 6,
+            "cursor": "hand2",
+        }
 
         self.hear_button = tk.Button(
             controls, text="🎙️ Hear", bg=BTN_HEAR, activebackground="#21867a", command=self.start_listening, **btn_style
         )
-        self.hear_button.pack(side=tk.LEFT, padx=(0, 8))
+        self.hear_button.pack(side=tk.LEFT, padx=(0, 6))
 
         self.stop_button = tk.Button(
             controls, text="⏹️ Stop", bg=BTN_STOP, activebackground="#cf5c3f", state=tk.DISABLED, command=self.stop_listening, **btn_style
         )
-        self.stop_button.pack(side=tk.LEFT, padx=8)
+        self.stop_button.pack(side=tk.LEFT, padx=6)
+
+        self.repeat_button = tk.Button(
+            controls, text="🔊 Repeat", bg=BTN_REPEAT, activebackground="#e08b49", state=tk.DISABLED, command=self.repeat_last, **btn_style
+        )
+        self.repeat_button.pack(side=tk.LEFT, padx=6)
 
         self.export_button = tk.Button(
             controls, text="💾 Export", bg=BTN_EXPORT, activebackground="#2b6ed9", command=self.export_transcript, **btn_style
         )
-        self.export_button.pack(side=tk.LEFT, padx=8)
+        self.export_button.pack(side=tk.LEFT, padx=6)
 
         self.delete_button = tk.Button(
             controls, text="🗑️ Delete Old", bg=BTN_CLEAR, activebackground="#565e64", command=self.clear_transcript, **btn_style
         )
-        self.delete_button.pack(side=tk.LEFT, padx=8)
+        self.delete_button.pack(side=tk.LEFT, padx=6)
 
         # Right-aligned language selector + Mute toggle
         right_box = tk.Frame(controls, bg=BG_MAIN)
@@ -206,7 +230,7 @@ class MolenaApp:
         self.mute_var = tk.BooleanVar(value=False)
         self.mute_check = tk.Checkbutton(
             right_box,
-            text="🔇 Mute Parrot",
+            text="🔇 Mute",
             variable=self.mute_var,
             command=self._toggle_mute,
             font=("Segoe UI", 9, "bold"),
@@ -216,23 +240,23 @@ class MolenaApp:
             activebackground=BG_MAIN,
             activeforeground=ACCENT_GOLD,
         )
-        self.mute_check.pack(side=tk.RIGHT, padx=(10, 0))
+        self.mute_check.pack(side=tk.RIGHT, padx=(8, 0))
 
         self.language_var = tk.StringVar(value="English")
         self.lang_menu = ttk.Combobox(
             right_box,
             textvariable=self.language_var,
             values=list(LANGUAGES.keys()),
-            width=10,
+            width=9,
             state="readonly",
             font=("Segoe UI", 10),
         )
-        self.lang_menu.pack(side=tk.RIGHT, padx=6)
+        self.lang_menu.pack(side=tk.RIGHT, padx=4)
 
         tk.Label(
             right_box,
-            text="🌍 Language:",
-            font=("Segoe UI", 10, "bold"),
+            text="🌍",
+            font=("Segoe UI", 11),
             fg="#e9f5f2",
             bg=BG_MAIN,
         ).pack(side=tk.RIGHT)
@@ -242,6 +266,19 @@ class MolenaApp:
             content = TRANSCRIPT_FILE.read_text(encoding="utf-8", errors="replace").strip()
             if content:
                 self._append_to_display(content + "\n")
+                # Restore the last spoken phrase so Repeat works even after reopening Molena
+                last_line = content.splitlines()[-1].strip()
+                if "] " in last_line:
+                    header_part, phrase = last_line.split("] ", 1)
+                    self.last_phrase = phrase.strip()
+                    if "| Arabic" in header_part:
+                        self.last_language = "Arabic"
+                    else:
+                        self.last_language = "English"
+                else:
+                    self.last_phrase = last_line
+                if self.last_phrase:
+                    self.repeat_button.config(state=tk.NORMAL)
 
     def _toggle_mute(self) -> None:
         self.speaker.muted = self.mute_var.get()
@@ -262,20 +299,25 @@ class MolenaApp:
             while True:
                 kind, payload = self.ui_queue.get_nowait()
                 if kind == "phrase":
+                    text, lang = payload
                     stamp = datetime.now().strftime("%H:%M:%S")
-                    lang = self.language_var.get()
-                    entry = f"[{stamp} | {lang}] {payload}\n"
+                    entry = f"[{stamp} | {lang}] {text}\n"
                     self._append_to_display(entry)
                     with TRANSCRIPT_FILE.open("a", encoding="utf-8") as f:
                         f.write(entry)
-                    self.speaker.speak(payload, lang)
+                    self.last_phrase = text
+                    self.last_language = lang
+                    self.repeat_button.config(state=tk.NORMAL)
+                    self.speaker.speak(text, lang)
                 elif kind == "status":
-                    bg = "#90be6d" if "Listening" in payload else "#f9c74f"
-                    self._set_status(payload, badge_bg=bg)
+                    msg = str(payload)
+                    bg = "#90be6d" if "Listening" in msg else "#f9c74f"
+                    self._set_status(msg, badge_bg=bg)
                 elif kind == "stopped":
+                    reason = str(payload) or "🦜 Idle — Click 'Hear' to wake Molena"
                     self.hear_button.config(state=tk.NORMAL)
                     self.stop_button.config(state=tk.DISABLED)
-                    self._set_status("🦜 Idle — Click 'Hear' to wake Molena", badge_bg="#a8dadc")
+                    self._set_status(reason, badge_bg="#a8dadc")
                 elif kind == "error":
                     self.hear_button.config(state=tk.NORMAL)
                     self.stop_button.config(state=tk.DISABLED)
@@ -285,30 +327,45 @@ class MolenaApp:
         self.root.after(100, self._poll_ui_queue)
 
     def _listen_worker(self) -> None:
-        """Background thread with bounded timeouts so Stop finishes within ~1-2 seconds."""
+        """Listen continuously for long phrases; auto-stop after 15s of silence."""
+        stop_reason = "🦜 Idle — Click 'Hear' to wake Molena"
         try:
             with sr.Microphone() as source:
                 self.ui_queue.put(("status", "🎧 Calibrating ambient noise..."))
                 self.recognizer.adjust_for_ambient_noise(source, duration=0.5)
+                last_activity = time.monotonic()
 
                 while not self.stop_event.is_set():
+                    silent_for = time.monotonic() - last_activity
+                    if silent_for >= SILENCE_AUTO_STOP_SECONDS:
+                        stop_reason = f"🦜 Stopped automatically after {int(SILENCE_AUTO_STOP_SECONDS)}s of silence"
+                        break
+
                     lang_name = self.language_var.get()
                     sr_code = LANGUAGES[lang_name]["sr_code"]
-                    self.ui_queue.put(("status", f"🦜 Listening ({lang_name})... Speak now!"))
+                    remaining = max(1, int(SILENCE_AUTO_STOP_SECONDS - silent_for))
+                    self.ui_queue.put(("status", f"🦜 Listening ({lang_name})... Speak now! (auto-stop in {remaining}s)"))
 
                     try:
-                        audio = self.recognizer.listen(source, timeout=1.5, phrase_time_limit=12)
+                        audio = self.recognizer.listen(
+                            source,
+                            timeout=LISTEN_CHUNK_TIMEOUT,
+                            phrase_time_limit=PHRASE_TIME_LIMIT,
+                        )
                     except sr.WaitTimeoutError:
-                        continue  # Loop back immediately to check stop_event!
+                        continue  # Loop back to update countdown and check 15s silence / stop_event
 
                     if self.stop_event.is_set():
                         break
 
+                    # Speech audio was captured — reset silence timer
+                    last_activity = time.monotonic()
                     self.ui_queue.put(("status", "✨ Recognizing speech..."))
                     try:
                         recognized = self.recognizer.recognize_google(audio, language=sr_code).strip()
                         if recognized:
-                            self.ui_queue.put(("phrase", recognized))
+                            last_activity = time.monotonic()
+                            self.ui_queue.put(("phrase", (recognized, lang_name)))
                     except sr.UnknownValueError:
                         continue
                     except sr.RequestError as exc:
@@ -321,7 +378,7 @@ class MolenaApp:
             self.ui_queue.put(("error", f"Audio error: {exc}"))
             return
 
-        self.ui_queue.put(("stopped", ""))
+        self.ui_queue.put(("stopped", stop_reason))
 
     def start_listening(self) -> None:
         if self.listen_thread and self.listen_thread.is_alive():
@@ -337,6 +394,14 @@ class MolenaApp:
         self.stop_event.set()
         self.stop_button.config(state=tk.DISABLED)
         self._set_status("⏹️ Stopping listener...", badge_bg="#f9c74f")
+
+    def repeat_last(self) -> None:
+        """Speak the last recognized phrase aloud again (even if Mute is toggled on)."""
+        if not self.last_phrase:
+            messagebox.showinfo("Molena Repeat", "Molena hasn't heard anything yet — click Hear and speak first!")
+            return
+        self._set_status(f"🔊 Repeating ({self.last_language}): “{self.last_phrase[:45]}”", badge_bg="#ffd166")
+        self.speaker.speak(self.last_phrase, self.last_language, force=True)
 
     def export_transcript(self) -> None:
         content = self.text_display.get("1.0", tk.END).strip()
@@ -357,6 +422,8 @@ class MolenaApp:
         if not messagebox.askyesno("Clear Transcript", "Clear the screen and reset My_Words.txt?"):
             return
         TRANSCRIPT_FILE.write_text("", encoding="utf-8")
+        self.last_phrase = None
+        self.repeat_button.config(state=tk.DISABLED)
         self.text_display.config(state=tk.NORMAL)
         self.text_display.delete("1.0", tk.END)
         self.text_display.config(state=tk.DISABLED)

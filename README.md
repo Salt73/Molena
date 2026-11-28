@@ -29,9 +29,9 @@
 
 ## ⚡ Features
 
-- 🎙️ **Live Speech Recognition:** Converts your voice into timestamped text on screen without freezing the UI.
-- 🦜 **Language-Aware Text-to-Speech:** Automatically switches to an installed Arabic TTS voice for Arabic phrases (and English voice for English), or mutes on demand.
-- 🚥 **Responsive Controls:** Live status banner (`🦜 Listening...` / `🎧 Calibrating...` / `🦜 Idle`), **Hear**, **Stop**, **Export**, and **Delete Old**.
+- 🎙️ **Live Speech Recognition (Extended Window + 15s Silence Auto-Stop):** Captures long, natural phrases (up to 45s) and automatically stops listening if there are more than 15 seconds of continuous silence.
+- 🦜 **Language-Aware Text-to-Speech + On-Demand Repeat:** Automatically switches to an installed Arabic/English TTS voice, with a **🔊 Repeat** button to replay the last spoken phrase anytime and a **🔇 Mute** toggle.
+- 🚥 **Responsive Controls:** Live status banner with silence countdown, **Hear**, **Stop**, **Repeat**, **Export**, and **Delete Old**.
 - 📚 **Automatic Saving & Export:** Every phrase is logged to `My_Words.txt`, plus a **💾 Export** button to save `.txt` or `.md` transcripts anywhere.
 - ✨ **Tropical Parrot Tkinter UI:** Rainforest theme, colorful action buttons, and a feather-light experience.
 
